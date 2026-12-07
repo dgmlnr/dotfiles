@@ -12,17 +12,22 @@
 #
 # The test: a separate Chrome instance with a throwaway profile, on Wayland, for
 # a few seconds. Chrome logs each crash as "GPU process exited unexpectedly"
-# within seconds of start; none means Wayland is worth trying again. A Chrome
-# window shows for those seconds, once per new pair of versions.
+# within seconds of start; none, with Chrome still running at the end, means
+# Wayland is worth trying again. A Chrome window shows for those seconds, once
+# per new pair of versions.
 
 set -eu
 
 APP_NAME=chrome-wayland-check
 FLAGS_FILE=${XDG_CONFIG_HOME:-$HOME/.config}/chrome-flags.conf
 STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/$APP_NAME
-STATE_FILE=$STATE_DIR/tested
+TESTED_FILE=$STATE_DIR/tested # the `pacman -Q` lines of the last completed test
+RESULT_FILE=$STATE_DIR/result # its verdict: works or crashes
+SKIPS_FILE=$STATE_DIR/skips   # runs in a row without a Wayland session
+MAX_SKIPS=3
 # The launcher, not /usr/bin/google-chrome-stable: that wrapper adds the flags
-# file's --ozone-platform=x11, the one thing this test must leave out.
+# file's --ozone-platform=x11, the one thing this test must leave out. The
+# launcher execs the browser, so its PID is the browser's.
 CHROME=${CHROME_WAYLAND_CHECK_CHROME:-/opt/google/chrome/google-chrome}
 SECONDS_ON_WAYLAND=${CHROME_WAYLAND_CHECK_SECONDS:-15}
 START_TIMEOUT=${CHROME_WAYLAND_CHECK_START_TIMEOUT:-20}
@@ -36,36 +41,60 @@ notify() { # urgency, title, body
 }
 
 # A check that cannot run says so: silence would look the same as "still broken".
-# No state is written, so the next run tries again.
+# No test result is written, so the next run tries again.
 fail() {
 	echo "$APP_NAME: $1" >&2
 	notify critical "Chrome Wayland check FAILED" "$1"
 	exit 1
 }
 
-# Nothing to re-test unless the workaround is in place.
-if [ ! -f "$FLAGS_FILE" ] || ! grep -v '^#' "$FLAGS_FILE" | grep -qxF -- '--ozone-platform=x11'; then
+works_again() { # versions line
+	notify normal "Chrome works on Wayland again" \
+		"$1: no GPU process crash in ${SECONDS_ON_WAYLAND}s. Delete $FLAGS_FILE, restart Chrome and check WebGL in chrome://gpu."
+}
+
+# Nothing to re-test unless the workaround is in place. Flags may share a line,
+# carry trailing blanks or a CR, as the wrapper splits them on whitespace.
+if [ ! -f "$FLAGS_FILE" ] ||
+	! grep -v '^#' "$FLAGS_FILE" | tr -d '\r' | tr -s '[:blank:]' '[\n*]' | grep -qxF -- '--ozone-platform=x11'; then
 	exit 0
 fi
 
 versions=$(pacman -Q google-chrome mesa 2>&1) || fail "pacman -Q google-chrome mesa failed: $versions"
-if [ -f "$STATE_FILE" ] && [ "$(cat "$STATE_FILE")" = "$versions" ]; then
+summary="Chrome $(printf '%s\n' "$versions" | awk '$1 == "google-chrome" { print $2 }'), Mesa $(printf '%s\n' "$versions" | awk '$1 == "mesa" { print $2 }')"
+
+if [ -f "$TESTED_FILE" ] && [ "$(cat "$TESTED_FILE")" = "$versions" ]; then
+	# Already tested. A "works again" verdict repeats on every run until the flags
+	# file goes: one missed notification must not keep the workaround for good.
+	if [ "$(cat "$RESULT_FILE" 2> /dev/null)" = works ]; then
+		echo "$APP_NAME: $summary already tested: works on Wayland; the flags file is still there"
+		works_again "$summary"
+	fi
 	exit 0
 fi
 
-# Without a Wayland session there is nothing to test against (a timer can fire
-# before Hyprland exports WAYLAND_DISPLAY to systemd). The next run retries.
+# Without a Wayland session there is nothing to test against: a timer can fire
+# before Hyprland exports WAYLAND_DISPLAY to systemd, and the next run retries.
+# Several runs in a row without it mean the export is missing, which is breakage.
+mkdir -p "$STATE_DIR"
 if [ -z "${WAYLAND_DISPLAY:-}" ]; then
-	echo "$APP_NAME: no WAYLAND_DISPLAY yet; the next run retries" >&2
+	skips=$(($(cat "$SKIPS_FILE" 2> /dev/null || echo 0) + 1))
+	echo "$skips" > "$SKIPS_FILE"
+	if [ "$skips" -ge "$MAX_SKIPS" ]; then
+		fail "No WAYLAND_DISPLAY in the systemd user environment for $skips runs in a row. Hyprland has to export it: dbus-update-activation-environment --systemd WAYLAND_DISPLAY."
+	fi
+	echo "$APP_NAME: no WAYLAND_DISPLAY yet ($skips of $MAX_SKIPS runs); the next run retries" >&2
 	exit 0
 fi
+rm -f -- "$SKIPS_FILE"
 
 profile=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/$APP_NAME.XXXXXX")
-log=$profile.log
+log=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/$APP_NAME.log.XXXXXX")
 pid=""
 
 # Stops this test's Chrome and nothing else: every one of its processes (zygote,
-# GPU, renderers) carries the throwaway profile path, and no other Chrome does.
+# GPU, renderers, utilities) carries the throwaway profile path, and no other
+# Chrome does.
 stop_chrome() {
 	if [ -n "$pid" ]; then
 		kill "$pid" 2> /dev/null || true
@@ -85,38 +114,42 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM
 
-# --remote-debugging-port=0 is only for its readiness signal: Chrome writes
-# DevToolsActivePort into the profile once the browser is up. The port listens
-# on localhost, for this throwaway profile, for a few seconds.
 "$CHROME" --user-data-dir="$profile" --no-first-run --no-default-browser-check \
-	--password-store=basic --ozone-platform=wayland --remote-debugging-port=0 \
-	--enable-logging=stderr about:blank > "$log" 2>&1 &
+	--password-store=basic --ozone-platform=wayland --enable-logging=stderr \
+	about:blank > "$log" 2>&1 &
 pid=$!
 
+# Chrome links SingletonLock into the profile as soon as the browser process owns
+# it (about 250 ms), before it starts the GPU process.
 halves=0
-until [ -s "$profile/DevToolsActivePort" ]; do
-	if [ "$halves" -ge $((START_TIMEOUT * 2)) ]; then
-		fail "Chrome did not start on Wayland within ${START_TIMEOUT}s. Last log line: $(tail -n 1 "$log")"
-	fi
+until [ -L "$profile/SingletonLock" ]; do
 	if ! kill -0 "$pid" 2> /dev/null; then
 		fail "Chrome exited before it started on Wayland. Last log line: $(tail -n 1 "$log")"
+	fi
+	if [ "$halves" -ge $((START_TIMEOUT * 2)) ]; then
+		fail "Chrome did not start on Wayland within ${START_TIMEOUT}s. Last log line: $(tail -n 1 "$log")"
 	fi
 	sleep 0.5
 	halves=$((halves + 1))
 done
 sleep "$SECONDS_ON_WAYLAND"
 crashes=$(grep -c 'GPU process exited unexpectedly' "$log" || true)
+# No crash line proves nothing if Chrome died some other way during the test.
+if [ "$crashes" -eq 0 ] && ! kill -0 "$pid" 2> /dev/null; then
+	fail "Chrome exited during the ${SECONDS_ON_WAYLAND}s test on Wayland, so the result is unknown. Last log line: $(tail -n 1 "$log")"
+fi
 stop_chrome
 
-chrome_version=$(printf '%s\n' "$versions" | awk '$1 == "google-chrome" { print $2 }')
-mesa_version=$(printf '%s\n' "$versions" | awk '$1 == "mesa" { print $2 }')
 if [ "$crashes" -gt 0 ]; then
+	result=crashes
+	echo "$APP_NAME: $summary: the GPU process crashed $crashes time(s) in ${SECONDS_ON_WAYLAND}s on Wayland"
 	notify normal "Chrome still crashes on Wayland" \
-		"Chrome $chrome_version, Mesa $mesa_version: the GPU process crashed $crashes time(s) in ${SECONDS_ON_WAYLAND}s. Keep $FLAGS_FILE."
+		"$summary: the GPU process crashed $crashes time(s) in ${SECONDS_ON_WAYLAND}s. Keep $FLAGS_FILE."
 else
-	notify normal "Chrome works on Wayland again" \
-		"Chrome $chrome_version, Mesa $mesa_version: no GPU process crash in ${SECONDS_ON_WAYLAND}s. Delete $FLAGS_FILE, restart Chrome and check WebGL in chrome://gpu."
+	result=works
+	echo "$APP_NAME: $summary: no GPU process crash in ${SECONDS_ON_WAYLAND}s on Wayland"
+	works_again "$summary"
 fi
 
-mkdir -p "$STATE_DIR"
-printf '%s\n' "$versions" > "$STATE_FILE"
+printf '%s\n' "$result" > "$RESULT_FILE"
+printf '%s\n' "$versions" > "$TESTED_FILE"
