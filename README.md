@@ -144,10 +144,17 @@ finds that day for you:
 
 - A user timer runs it 5 minutes after login and daily after that.
 - It does nothing without the flags file, or when `google-chrome` and `mesa`
-  have the same versions as its last test (`~/.local/state/chrome-wayland-check/tested`).
+  have the same versions as its last test (`~/.local/state/chrome-wayland-check/`
+  keeps those versions and the verdict).
 - After an update it starts a throwaway Chrome profile on Wayland for 15
   seconds (a Chrome window shows) and sends a notification: still crashing, or
-  works again. It never deletes the flags file.
+  works again. The verdict also goes to the journal
+  (`journalctl --user -u chrome-wayland-check`). It never deletes the flags file.
+- A "works again" verdict repeats at every run until the flags file is gone, so
+  one missed notification does not keep the workaround for good.
+- It needs `WAYLAND_DISPLAY` in the systemd user environment, which
+  the Hyprland config exports with `dbus-update-activation-environment --systemd`.
+  After 3 runs in a row without it, it reports a failure.
 - When the notification says Wayland works: delete `~/.config/chrome-flags.conf`
   (and `dot_config/chrome-flags.conf` here), restart Chrome and check WebGL in
   `chrome://gpu`.
