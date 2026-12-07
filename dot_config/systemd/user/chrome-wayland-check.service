@@ -1,0 +1,9 @@
+[Unit]
+Description=Re-test Chrome on Wayland after a Chrome or Mesa update
+Documentation=file://%h/.local/bin/chrome-wayland-check
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/chrome-wayland-check
+# A run is a version comparison, or one Chrome start of about 15s plus cleanup.
+TimeoutStartSec=2min
