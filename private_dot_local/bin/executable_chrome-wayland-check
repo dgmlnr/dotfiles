@@ -1,0 +1,122 @@
+#!/bin/sh
+# Re-test Chrome on Wayland after a Chrome or Mesa update, while
+# ~/.config/chrome-flags.conf keeps it on XWayland. Notify only: the flags file
+# is never touched, removing it stays a human decision.
+#
+# Why the flags file exists: since 2026-11-26 (Chrome 158 with Mesa 26.3.1), on
+# hexdev's RX 570, Chrome's GPU process aborts three times at start on Wayland.
+# Chrome then turns GPU access off for the session, so WebGL is gone and web
+# maps stop working. The same Chrome and Mesa work under XWayland
+# (--ozone-platform=x11). The workaround should go the day an update fixes
+# Wayland, and nobody remembers to try, so this script tries after every update.
+#
+# The test: a separate Chrome instance with a throwaway profile, on Wayland, for
+# a few seconds. Chrome logs each crash as "GPU process exited unexpectedly"
+# within seconds of start; none means Wayland is worth trying again. A Chrome
+# window shows for those seconds, once per new pair of versions.
+
+set -eu
+
+APP_NAME=chrome-wayland-check
+FLAGS_FILE=${XDG_CONFIG_HOME:-$HOME/.config}/chrome-flags.conf
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/$APP_NAME
+STATE_FILE=$STATE_DIR/tested
+# The launcher, not /usr/bin/google-chrome-stable: that wrapper adds the flags
+# file's --ozone-platform=x11, the one thing this test must leave out.
+CHROME=${CHROME_WAYLAND_CHECK_CHROME:-/opt/google/chrome/google-chrome}
+SECONDS_ON_WAYLAND=${CHROME_WAYLAND_CHECK_SECONDS:-15}
+START_TIMEOUT=${CHROME_WAYLAND_CHECK_START_TIMEOUT:-20}
+
+# systemd user services do not reliably inherit the session bus address, and
+# notify-send fails silently without it.
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus}"
+
+notify() { # urgency, title, body
+	notify-send --app-name="$APP_NAME" --urgency="$1" --icon=google-chrome "$2" "$3"
+}
+
+# A check that cannot run says so: silence would look the same as "still broken".
+# No state is written, so the next run tries again.
+fail() {
+	echo "$APP_NAME: $1" >&2
+	notify critical "Chrome Wayland check FAILED" "$1"
+	exit 1
+}
+
+# Nothing to re-test unless the workaround is in place.
+if [ ! -f "$FLAGS_FILE" ] || ! grep -v '^#' "$FLAGS_FILE" | grep -qxF -- '--ozone-platform=x11'; then
+	exit 0
+fi
+
+versions=$(pacman -Q google-chrome mesa 2>&1) || fail "pacman -Q google-chrome mesa failed: $versions"
+if [ -f "$STATE_FILE" ] && [ "$(cat "$STATE_FILE")" = "$versions" ]; then
+	exit 0
+fi
+
+# Without a Wayland session there is nothing to test against (a timer can fire
+# before Hyprland exports WAYLAND_DISPLAY to systemd). The next run retries.
+if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+	echo "$APP_NAME: no WAYLAND_DISPLAY yet; the next run retries" >&2
+	exit 0
+fi
+
+profile=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/$APP_NAME.XXXXXX")
+log=$profile.log
+pid=""
+
+# Stops this test's Chrome and nothing else: every one of its processes (zygote,
+# GPU, renderers) carries the throwaway profile path, and no other Chrome does.
+stop_chrome() {
+	if [ -n "$pid" ]; then
+		kill "$pid" 2> /dev/null || true
+	fi
+	pkill -f -- "--user-data-dir=$profile" 2> /dev/null || true
+	tries=0
+	while pgrep -f -- "--user-data-dir=$profile" > /dev/null 2>&1 && [ "$tries" -lt 10 ]; do
+		sleep 0.5
+		tries=$((tries + 1))
+	done
+	pkill -KILL -f -- "--user-data-dir=$profile" 2> /dev/null || true
+}
+cleanup() {
+	stop_chrome
+	rm -rf -- "$profile" "$log"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+# --remote-debugging-port=0 is only for its readiness signal: Chrome writes
+# DevToolsActivePort into the profile once the browser is up. The port listens
+# on localhost, for this throwaway profile, for a few seconds.
+"$CHROME" --user-data-dir="$profile" --no-first-run --no-default-browser-check \
+	--password-store=basic --ozone-platform=wayland --remote-debugging-port=0 \
+	--enable-logging=stderr about:blank > "$log" 2>&1 &
+pid=$!
+
+halves=0
+until [ -s "$profile/DevToolsActivePort" ]; do
+	if [ "$halves" -ge $((START_TIMEOUT * 2)) ]; then
+		fail "Chrome did not start on Wayland within ${START_TIMEOUT}s. Last log line: $(tail -n 1 "$log")"
+	fi
+	if ! kill -0 "$pid" 2> /dev/null; then
+		fail "Chrome exited before it started on Wayland. Last log line: $(tail -n 1 "$log")"
+	fi
+	sleep 0.5
+	halves=$((halves + 1))
+done
+sleep "$SECONDS_ON_WAYLAND"
+crashes=$(grep -c 'GPU process exited unexpectedly' "$log" || true)
+stop_chrome
+
+chrome_version=$(printf '%s\n' "$versions" | awk '$1 == "google-chrome" { print $2 }')
+mesa_version=$(printf '%s\n' "$versions" | awk '$1 == "mesa" { print $2 }')
+if [ "$crashes" -gt 0 ]; then
+	notify normal "Chrome still crashes on Wayland" \
+		"Chrome $chrome_version, Mesa $mesa_version: the GPU process crashed $crashes time(s) in ${SECONDS_ON_WAYLAND}s. Keep $FLAGS_FILE."
+else
+	notify normal "Chrome works on Wayland again" \
+		"Chrome $chrome_version, Mesa $mesa_version: no GPU process crash in ${SECONDS_ON_WAYLAND}s. Delete $FLAGS_FILE, restart Chrome and check WebGL in chrome://gpu."
+fi
+
+mkdir -p "$STATE_DIR"
+printf '%s\n' "$versions" > "$STATE_FILE"

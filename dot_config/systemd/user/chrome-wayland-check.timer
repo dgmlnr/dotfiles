@@ -1,0 +1,14 @@
+[Unit]
+Description=Re-test Chrome on Wayland after a Chrome or Mesa update
+
+[Timer]
+# A few minutes after login, once Hyprland has exported WAYLAND_DISPLAY to
+# systemd, and daily after that. A run only compares versions unless Chrome or
+# Mesa changed since the last test.
+OnStartupSec=5min
+OnCalendar=daily
+# Catch up on the next boot when the machine was off at the scheduled time.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

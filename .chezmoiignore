@@ -3,6 +3,7 @@ README.md
 LICENSE
 packages/
 docs/
+tests/
 
 # Secrets: never manage the machine-local secrets file (created by hand per machine).
 .config/shell/secrets.sh
@@ -27,6 +28,13 @@ docs/
 .config/nvim/spell/
 .config/zellij/plugins/
 .config/mako/config.bak
+
+# Chrome's flags file keeps Chrome on XWayland on `hexdev`, where its GPU process
+# crashes on Wayland (see README, "Chrome on Wayland"). Other hosts keep Chrome's
+# default; chrome-wayland-check does nothing on a host without this file.
+{{ if ne .chezmoi.hostname "hexdev" -}}
+.config/chrome-flags.conf
+{{- end }}
 
 # Remote-access SERVER scripts: only `hexdev` runs wayvnc + Sunshine/Moonlight.
 # On every other host these are dead code that would sit in $HOME referencing

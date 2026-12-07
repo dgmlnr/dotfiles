@@ -12,7 +12,8 @@ drifts between machines.
 - **Dev:** `nvim` (LazyVim config, no `spell/`), `zellij` (config, no `plugins/`),
   `atuin`, `carapace`, `.gitconfig` (+ `.gitconfig-work`), VS Code `settings.json`
 - **Theme:** GTK 3/4 `settings.ini`
-- **Scripts:** `~/.local/bin/arch-setup-paint-safetynet`
+- **Scripts:** `~/.local/bin/arch-setup-paint-safetynet`, `~/.local/bin/chrome-wayland-check`
+- **User services:** `chrome-wayland-check.timer` (see "Chrome on Wayland" below)
 - **Package manifests:** `packages/<hostname>.txt` + `packages/<hostname>-aur.txt`
 
 Regenerable state (fish completions, nvim spell files, zellij plugins) and all
@@ -106,8 +107,8 @@ cost the laptop's i915 compression and tiling).
 ### 2. `.chezmoiignore` is a template
 
 It branches on hostname to keep host-irrelevant files out of `$HOME` entirely.
-Today that is the seven remote-access **server** scripts, which exist only for
-`hexdev`:
+Today that is the seven remote-access **server** scripts and Chrome's flags file
+(see "Chrome on Wayland"), which exist only for `hexdev`:
 
 ```
 {{ if ne .chezmoi.hostname "hexdev" -}}
@@ -129,3 +130,34 @@ mechanisms 1 and 2; inline conditionals scattered through a long file are the
 thing this layout exists to avoid.
 
 Always run `chezmoi diff` before `chezmoi apply` — nothing is ever applied blind.
+
+## Chrome on Wayland (`hexdev`)
+
+Since 2026-11-26 (Chrome 158 with Mesa 26.3.1), Chrome's GPU process crashes
+three times at start on Wayland on `hexdev`'s RX 570. Chrome then turns GPU
+access off, so WebGL and web maps stop working. Under XWayland the same versions
+work, so `~/.config/chrome-flags.conf` (`hexdev` only, see `.chezmoiignore`)
+holds `--ozone-platform=x11`. `/usr/bin/google-chrome-stable` reads that file.
+
+The workaround should go once an update fixes Wayland. `chrome-wayland-check`
+finds that day for you:
+
+- A user timer runs it 5 minutes after login and daily after that.
+- It does nothing without the flags file, or when `google-chrome` and `mesa`
+  have the same versions as its last test (`~/.local/state/chrome-wayland-check/tested`).
+- After an update it starts a throwaway Chrome profile on Wayland for 15
+  seconds (a Chrome window shows) and sends a notification: still crashing, or
+  works again. It never deletes the flags file.
+- When the notification says Wayland works: delete `~/.config/chrome-flags.conf`
+  (and `dot_config/chrome-flags.conf` here), restart Chrome and check WebGL in
+  `chrome://gpu`.
+
+Enable it once per machine after `chezmoi apply`:
+
+```
+systemctl --user daemon-reload
+systemctl --user enable --now chrome-wayland-check.timer
+```
+
+Tests: `bash tests/chrome-wayland-check.test.sh` (stubs only, no real Chrome).
+`tests/` stays out of `$HOME` through `.chezmoiignore`.
