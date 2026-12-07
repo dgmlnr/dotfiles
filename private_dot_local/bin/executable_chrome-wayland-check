@@ -78,7 +78,9 @@ fi
 # Several runs in a row without it mean the export is missing, which is breakage.
 mkdir -p "$STATE_DIR"
 if [ -z "${WAYLAND_DISPLAY:-}" ]; then
-	skips=$(($(cat "$SKIPS_FILE" 2> /dev/null || echo 0) + 1))
+	skips=$(cat "$SKIPS_FILE" 2> /dev/null || true)
+	case $skips in '' | *[!0-9]*) skips=0 ;; esac
+	skips=$((skips + 1))
 	echo "$skips" > "$SKIPS_FILE"
 	if [ "$skips" -ge "$MAX_SKIPS" ]; then
 		fail "No WAYLAND_DISPLAY in the systemd user environment for $skips runs in a row. Hyprland has to export it: dbus-update-activation-environment --systemd WAYLAND_DISPLAY."
@@ -88,14 +90,16 @@ if [ -z "${WAYLAND_DISPLAY:-}" ]; then
 fi
 rm -f -- "$SKIPS_FILE"
 
-profile=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/$APP_NAME.XXXXXX")
-log=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/$APP_NAME.log.XXXXXX")
+profile=""
+log=""
 pid=""
 
 # Stops this test's Chrome and nothing else: every one of its processes (zygote,
 # GPU, renderers, utilities) carries the throwaway profile path, and no other
-# Chrome does.
+# Chrome does. Without a profile path there is no Chrome of ours, and an empty
+# pattern would match every Chrome profile, so it returns at once.
 stop_chrome() {
+	[ -n "$profile" ] || return 0
 	if [ -n "$pid" ]; then
 		kill "$pid" 2> /dev/null || true
 	fi
@@ -109,10 +113,16 @@ stop_chrome() {
 }
 cleanup() {
 	stop_chrome
-	rm -rf -- "$profile" "$log"
+	if [ -n "$profile" ]; then rm -rf -- "$profile"; fi
+	if [ -n "$log" ]; then rm -f -- "$log"; fi
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
+
+profile=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/$APP_NAME.XXXXXX") ||
+	fail "Could not create a throwaway Chrome profile in ${XDG_RUNTIME_DIR:-/tmp}"
+log=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/$APP_NAME.log.XXXXXX") ||
+	fail "Could not create the Chrome log file in ${XDG_RUNTIME_DIR:-/tmp}"
 
 "$CHROME" --user-data-dir="$profile" --no-first-run --no-default-browser-check \
 	--password-store=basic --ozone-platform=wayland --enable-logging=stderr \

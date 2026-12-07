@@ -154,7 +154,9 @@ finds that day for you:
   one missed notification does not keep the workaround for good.
 - It needs `WAYLAND_DISPLAY` in the systemd user environment, which
   the Hyprland config exports with `dbus-update-activation-environment --systemd`.
-  After 3 runs in a row without it, it reports a failure.
+  After 3 runs in a row without it, it reports a failure, and again at every
+  run until a run has it. A login without Hyprland (SSH, a text console) counts
+  as a run without it too.
 - When the notification says Wayland works: delete `~/.config/chrome-flags.conf`
   (and `dot_config/chrome-flags.conf` here), restart Chrome and check WebGL in
   `chrome://gpu`.

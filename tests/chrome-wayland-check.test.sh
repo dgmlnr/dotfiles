@@ -127,6 +127,14 @@ test_x11_flag_sharing_a_line_with_blanks_and_cr_is_found() {
 	teardown
 }
 
+test_longer_flag_with_the_x11_prefix_does_not_count() {
+	setup
+	printf -- '--ozone-platform=x11foo\n' > "$T/config/chrome-flags.conf"
+	run_check WAYLAND_DISPLAY=wayland-1
+	check "longer flag with the x11 prefix: Chrome not started" chrome_not_started
+	teardown
+}
+
 test_versions_already_tested_and_crashing_does_nothing() {
 	setup
 	flags_x11
@@ -268,6 +276,8 @@ test_no_wayland_session_waits_then_reports() {
 	check "no WAYLAND_DISPLAY, run 3: exit non-zero" [ "$STATUS" -ne 0 ]
 	check "no WAYLAND_DISPLAY, run 3: critical notification" notified "No WAYLAND_DISPLAY in the systemd user environment for 3 runs in a row"
 	check "no WAYLAND_DISPLAY, run 3: Chrome not started" chrome_not_started
+	run_check
+	check "no WAYLAND_DISPLAY, run 4: the failure repeats" [ "$(grep -c 'No WAYLAND_DISPLAY' "$T/notifications")" -eq 2 ]
 	echo 3 > "$T/crashes"
 	run_check WAYLAND_DISPLAY=wayland-1
 	check "WAYLAND_DISPLAY back: the test runs" chrome_started
@@ -275,9 +285,36 @@ test_no_wayland_session_waits_then_reports() {
 	teardown
 }
 
+test_unreadable_skip_count_starts_over() {
+	setup
+	flags_x11
+	mkdir -p "$T/state/chrome-wayland-check"
+	echo garbage > "$T/state/chrome-wayland-check/skips"
+	run_check
+	check "garbage skip count: exit 0" [ "$STATUS" -eq 0 ]
+	check "garbage skip count: no notification" no_notification
+	check "garbage skip count: counted as the first skip" [ "$(cat "$T/state/chrome-wayland-check/skips")" = 1 ]
+	teardown
+}
+
+test_failing_mktemp_is_reported_and_kills_nothing() {
+	setup
+	flags_x11
+	run_check WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR="$T/missing"
+	check "mktemp fails: exit non-zero" [ "$STATUS" -ne 0 ]
+	check "mktemp fails: failure notification" notified "Could not create a throwaway Chrome profile in $T/missing"
+	check "mktemp fails: Chrome not started" chrome_not_started
+	check "mktemp fails: no state, so the next run retries" [ -z "$(state)" ]
+	check "mktemp fails: another profile's process untouched" decoy_alive
+	teardown
+}
+
 test_no_flags_file_does_nothing
 test_flags_file_without_x11_line_does_nothing
 test_x11_flag_sharing_a_line_with_blanks_and_cr_is_found
+test_longer_flag_with_the_x11_prefix_does_not_count
+test_unreadable_skip_count_starts_over
+test_failing_mktemp_is_reported_and_kills_nothing
 test_versions_already_tested_and_crashing_does_nothing
 test_versions_already_tested_and_working_reminds_again
 test_new_versions_and_crashes_reports_still_broken
